@@ -580,9 +580,11 @@ class ModelsCommand extends Command
     public function getPropertiesFromTable($model)
     {
         $table = $model->getTable();
-        $schema = $model->getConnection()->getSchemaBuilder();
+        $connectionName = $this->getConnectionForModel($model);
+        $connection = $connectionName ? $this->laravel['db']->connection($connectionName) : $model->getConnection();
+        $schema = $connection->getSchemaBuilder();
         $columns = $schema->getColumns($table);
-        $driverName = $model->getConnection()->getDriverName();
+        $driverName = $connection->getDriverName();
 
 
         if (!$columns) {
@@ -597,16 +599,18 @@ class ModelsCommand extends Command
             } else {
                 // Match types to php equivalent
                 $type = match ($column['type_name']) {
-                    'tinyint', 'bit',
+                    'tinyint',
                     'integer', 'int', 'int4',
                     'smallint', 'int2',
                     'mediumint',
                     'bigint', 'int8' => 'int',
 
-                    'boolean', 'bool' => 'bool',
+                    'boolean', 'bool',
+                    'bit' => 'bool',
 
                     'float', 'real', 'float4',
-                    'double', 'float8' => 'float',
+                    'double', 'float8',
+                    'money', 'smallmoney' => 'float',
 
                     'decimal', 'numeric' => 'numeric',
 
@@ -1889,5 +1893,12 @@ class ModelsCommand extends Command
                 $this->foreignKeyConstraintsColumns[] = $columnName;
             }
         }
+    }
+
+    protected function getConnectionForModel(Model $model): ?string
+    {
+        $connections = $this->laravel['config']->get('ide-helper.model_db_connections', []);
+
+        return $connections[get_class($model)] ?? null;
     }
 }

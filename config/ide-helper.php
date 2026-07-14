@@ -371,4 +371,21 @@ return [
         // 'ide-helper:models --nowrite',
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Model database connections
+    |--------------------------------------------------------------------------
+    |
+    | Map model class names to database connections for schema introspection.
+    | Use this when models use different database connections than the default.
+    |
+    | Example:
+    |   'model_db_connections' => [
+    |       App\Models\User::class => 'mysql',
+    |       App\Models\Analytics::class => 'analytics',
+    |   ],
+    |
+    */
+    'model_db_connections' => [],
+
 ];
