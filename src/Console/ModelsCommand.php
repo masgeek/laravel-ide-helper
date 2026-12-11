@@ -44,6 +44,7 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Pivot;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Eloquent\SoftDeletingScope;
 use Illuminate\Database\Schema\Builder;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Arr;
@@ -131,6 +132,10 @@ class ModelsCommand extends Command
      * @var array<string, Context>
      */
     protected $contextCache = [];
+    /**
+     * @var array<string, array<int, string>>
+     */
+    protected $localTypeAliasCache = [];
     /**
      * @var array<string, true>
      */
@@ -636,8 +641,8 @@ class ModelsCommand extends Command
 
                 $this->setMethod(
                     Str::camel('where_' . $name),
-                    $this->getClassNameInDestinationFile($model, $builderClass)
-                    . '<static>|'
+                    $this->getBuilderTypeInDestinationFile($model, $builderClass)
+                    . '|'
                     . $this->getClassNameInDestinationFile($model, get_class($model)),
                     ['$value']
                 );
@@ -714,24 +719,24 @@ class ModelsCommand extends Command
                         $args = $this->getParameters($reflection);
                         //Remove the first ($query) argument
                         array_shift($args);
-                        $builder = $this->getClassNameInDestinationFile(
-                            $reflection->getDeclaringClass(),
+                        $builder = $this->getBuilderTypeInDestinationFile(
+                            new ReflectionClass($model),
                             get_class($model->newModelQuery())
                         );
                         $modelName = $this->getClassNameInDestinationFile(
                             new ReflectionClass($model),
                             get_class($model)
                         );
-                        $this->setMethod($name, $builder . '<static>|' . $modelName, $args, $comment);
+                        $this->setMethod($name, $builder . '|' . $modelName, $args, $comment);
                     }
                 } elseif (in_array($method, ['query', 'newQuery', 'newModelQuery'])
                 ) {
                     if ($this->laravel['config']->get('ide-helper.write_query_methods', true)) {
-                        $builder = $this->getClassNameInDestinationFile($model, get_class($model->newModelQuery()));
+                        $builder = $this->getBuilderTypeInDestinationFile($model, get_class($model->newModelQuery()));
 
                         $this->setMethod(
                             $method,
-                            $builder . '<static>|' . $this->getClassNameInDestinationFile($model, get_class($model))
+                            $builder . '|' . $this->getClassNameInDestinationFile($model, get_class($model))
                         );
                     }
 
@@ -947,11 +952,53 @@ class ModelsCommand extends Command
             }
         }
 
-        if ($this->relatedModelUsesSoftDeletes($relationObj)) {
+        if (
+            $this->relatedModelUsesSoftDeletes($relationObj)
+            && !$this->relationIncludesNonTrashedParents($relationObj)
+        ) {
             return true;
         }
 
         return false;
+    }
+
+    /**
+     * Check whether the relation explicitly opts into returning non-soft-deleted parents
+     * via ->withTrashed(), in which case the SoftDeletes-based nullability no longer applies.
+     *
+     * Returns false for ->onlyTrashed() and ->withoutTrashed(), which still leave the
+     * relation potentially empty depending on the parent's soft-delete state.
+     *
+     * @param Relation $relationObj
+     *
+     * @return bool
+     */
+    protected function relationIncludesNonTrashedParents(Relation $relationObj): bool
+    {
+        $query = $relationObj->getQuery();
+
+        if (!in_array(SoftDeletingScope::class, $query->removedScopes(), true)) {
+            return false;
+        }
+
+        $relatedModel = $relationObj->getRelated();
+
+        if (!method_exists($relatedModel, 'getQualifiedDeletedAtColumn')) {
+            return true;
+        }
+
+        $deletedAtColumn = $relatedModel->getQualifiedDeletedAtColumn();
+
+        foreach ($query->getQuery()->wheres ?? [] as $where) {
+            if (
+                ($where['column'] ?? null) === $deletedAtColumn
+                && in_array($where['type'] ?? null, ['Null', 'NotNull'], true)
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -1055,8 +1102,28 @@ class ModelsCommand extends Command
     public function getMethodType(Model $model, string $classType)
     {
         $modelName = $this->getClassNameInDestinationFile($model, get_class($model));
-        $builder = $this->getClassNameInDestinationFile($model, $classType);
-        return $builder . '<static>|' . $modelName;
+        $builder = $this->getBuilderTypeInDestinationFile($model, $classType);
+        return $builder . '|' . $modelName;
+    }
+
+    /**
+     * Get the builder type, adding the `<static>` generic only if the builder class declares a template itself.
+     */
+    protected function getBuilderTypeInDestinationFile(object $model, string $builderClass): string
+    {
+        $builder = $this->getClassNameInDestinationFile($model, $builderClass);
+
+        return $this->isGenericClass($builderClass) ? $builder . '<static>' : $builder;
+    }
+
+    protected function isGenericClass(string $className): bool
+    {
+        $className = ltrim($className, '\\');
+
+        return $this->genericClasses[$className] ??= (bool) preg_match(
+            '/@(?:phpstan-|psalm-)?template(?:-covariant|-contravariant)?\s/',
+            (new ReflectionClass($className))->getDocComment() ?: ''
+        );
     }
 
     /**
@@ -1319,6 +1386,8 @@ class ModelsCommand extends Command
         }
     }
 
+    /** @var array<class-string, bool> */
+    protected array $genericClasses = [];
     protected ?array $cachedRelationTypes = null;
     protected ?array $cachedRelationReturnTypes = null;
 
@@ -1446,10 +1515,53 @@ class ModelsCommand extends Command
                 return $typeAlias;
             }
 
+            $localTypeAlias = strtok(trim($returnTag->getContent()), " \t\n\r");
+
+            if ($localTypeAlias !== false
+                && in_array($localTypeAlias, $this->getLocalTypeAliases($reflection->getDeclaringClass()), true)
+            ) {
+                return $localTypeAlias;
+            }
+
             $type = $phpdoc->getTagsByName('return')[0]->getType();
         }
 
         return $type;
+    }
+
+    /**
+     * Get the type aliases declared or imported on the given class and its parents.
+     *
+     * These are local names rather than classes, so they must be left as-is
+     * instead of being resolved against the class namespace.
+     *
+     * @return array<int, string>
+     */
+    protected function getLocalTypeAliases(ReflectionClass $class): array
+    {
+        $key = $class->getName();
+
+        if (isset($this->localTypeAliasCache[$key])) {
+            return $this->localTypeAliasCache[$key];
+        }
+
+        $aliases = [];
+
+        for ($current = $class; $current !== false; $current = $current->getParentClass()) {
+            if (($docComment = $current->getDocComment()) === false) {
+                continue;
+            }
+
+            preg_match_all(
+                '/@(?:phpstan|psalm)-(?:import-)?type\s+([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)/',
+                $docComment,
+                $matches
+            );
+
+            $aliases = array_merge($aliases, $matches[1]);
+        }
+
+        return $this->localTypeAliasCache[$key] = array_values(array_unique($aliases));
     }
 
     protected function getDocBlockContext(\Reflector $reflector): Context
@@ -1707,7 +1819,7 @@ class ModelsCommand extends Command
 
         // after we have retrieved the builder's methods
         // get the class of the builder based on the FQCN option
-        $builderClassBasedOnFQCNOption = $this->getClassNameInDestinationFile($model, get_class($model->newModelQuery()));
+        $builderClassBasedOnFQCNOption = $this->getBuilderTypeInDestinationFile($model, get_class($model->newModelQuery()));
 
         foreach ($newMethodsFromNewBuilder as $builderMethod) {
             $reflection = new \ReflectionMethod($fullBuilderClass, $builderMethod);
@@ -1715,7 +1827,7 @@ class ModelsCommand extends Command
 
             $this->setMethod(
                 $builderMethod,
-                $builderClassBasedOnFQCNOption . '<static>|' . $this->getClassNameInDestinationFile($model, get_class($model)),
+                $builderClassBasedOnFQCNOption . '|' . $this->getClassNameInDestinationFile($model, get_class($model)),
                 $args
             );
         }
